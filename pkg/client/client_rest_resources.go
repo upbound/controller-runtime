@@ -17,11 +17,14 @@ limitations under the License.
 package client
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/kcp-dev/logicalcluster/v3"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -29,7 +32,15 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	"sigs.k8s.io/controller-runtime/pkg/kontext"
 )
+
+type clusterResources struct {
+	mapper meta.RESTMapper
+
+	// resourceByType stores type metadata
+	resourceByType map[cacheKey]*resourceMeta
+}
 
 // clientRestResources creates and stores rest clients and metadata for Kubernetes types.
 type clientRestResources struct {
@@ -43,13 +54,12 @@ type clientRestResources struct {
 	scheme *runtime.Scheme
 
 	// mapper maps GroupVersionKinds to Resources
-	mapper meta.RESTMapper
+	mapper func(ctx context.Context) (meta.RESTMapper, error)
 
 	// codecs are used to create a REST client for a gvk
 	codecs serializer.CodecFactory
 
-	// resourceByType stores type metadata
-	resourceByType map[cacheKey]*resourceMeta
+	clusterResources *lru.Cache[logicalcluster.Path, clusterResources]
 
 	mu sync.RWMutex
 }
@@ -65,6 +75,7 @@ func (c *clientRestResources) newResource(gvk schema.GroupVersionKind,
 	isList bool,
 	forceDisableProtoBuf bool,
 	isUnstructured bool,
+	mapper meta.RESTMapper,
 ) (*resourceMeta, error) {
 	if strings.HasSuffix(gvk.Kind, "List") && isList {
 		// if this was a list, treat it as a request for the item's resource
@@ -75,7 +86,7 @@ func (c *clientRestResources) newResource(gvk schema.GroupVersionKind,
 	if err != nil {
 		return nil, err
 	}
-	mapping, err := c.mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +102,7 @@ type applyConfiguration interface {
 
 // getResource returns the resource meta information for the given type of object.
 // If the object is a list, the resource represents the item's type instead.
-func (c *clientRestResources) getResource(obj any) (*resourceMeta, error) {
+func (c *clientRestResources) getResource(ctx context.Context, obj any) (*resourceMeta, error) {
 	var gvk schema.GroupVersionKind
 	var err error
 	var isApplyConfiguration bool
@@ -121,10 +132,24 @@ func (c *clientRestResources) getResource(obj any) (*resourceMeta, error) {
 	// It's better to do creation work twice than to not let multiple
 	// people make requests at once
 	c.mu.RLock()
+	cluster, _ := kontext.ClusterFrom(ctx)
+	cr, found := c.clusterResources.Get(cluster.Path())
+	if !found {
+		m, err := c.mapper(ctx)
+		if err != nil {
+			c.mu.RUnlock()
+			return nil, err
+		}
+		cr = clusterResources{
+			mapper:         m,
+			resourceByType: make(map[cacheKey]*resourceMeta),
+		}
+		c.clusterResources.Purge()
+		c.clusterResources.Add(cluster.Path(), cr)
+	}
 
 	cacheKey := cacheKey{gvk: gvk, forceDisableProtoBuf: forceDisableProtoBuf}
-
-	r, known := c.resourceByType[cacheKey]
+	r, known := cr.resourceByType[cacheKey]
 
 	c.mu.RUnlock()
 
@@ -140,17 +165,17 @@ func (c *clientRestResources) getResource(obj any) (*resourceMeta, error) {
 	// Initialize a new Client
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	r, err = c.newResource(gvk, isList, forceDisableProtoBuf, isUnstructured)
+	r, err = c.newResource(gvk, isList, forceDisableProtoBuf, isUnstructured, cr.mapper)
 	if err != nil {
 		return nil, err
 	}
-	c.resourceByType[cacheKey] = r
+	cr.resourceByType[cacheKey] = r
 	return r, err
 }
 
 // getObjMeta returns objMeta containing both type and object metadata and state.
-func (c *clientRestResources) getObjMeta(obj any) (*objMeta, error) {
-	r, err := c.getResource(obj)
+func (c *clientRestResources) getObjMeta(ctx context.Context, obj any) (*objMeta, error) {
+	r, err := c.getResource(ctx, obj)
 	if err != nil {
 		return nil, err
 	}
