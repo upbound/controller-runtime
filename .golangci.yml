@@ -19,7 +19,6 @@ linters:
     - exhaustive
     - forbidigo
     - ginkgolinter
-    - goconst
     - gocritic
     - gocyclo
     - goprintffuncname

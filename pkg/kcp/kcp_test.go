@@ -34,7 +34,6 @@ var _ = Describe("NewClusterAwareClient", Ordered, func() {
 			paths = append(paths, req.URL.Path)
 			mu.Unlock()
 
-			//nolint:goconst
 			switch req.URL.Path {
 			case "/api", "/clusters/root/api", "/clusters/*/api":
 				fallthrough
